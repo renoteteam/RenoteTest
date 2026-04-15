@@ -106,12 +106,51 @@ def get_notebook_language(notebook_path):
     metadata = notebook.get('metadata', {})
     kernelspec = metadata.get('kernelspec', {})
     language_info = metadata.get('language_info', {})
-    
-    return (
-        language_info.get('name', 'unknown'),
-        language_info.get('version', 'unknown'),
-        kernelspec.get('name', 'unknown')
-    )
+
+    return {
+        'language_name': str(language_info.get('name') or kernelspec.get('language') or 'unknown'),
+        'version': str(language_info.get('version') or 'unknown'),
+        'kernel_name': str(kernelspec.get('name') or 'unknown'),
+        'kernel_display_name': str(kernelspec.get('display_name') or 'unknown'),
+        'kernel_language': str(kernelspec.get('language') or 'unknown'),
+    }
+
+
+def is_python3_notebook(language_meta):
+    """
+    Determine whether notebook metadata indicates a Python 3 notebook.
+
+    Prefer explicit language_info.version when available. If version is missing,
+    fall back to kernelspec metadata such as name/display_name.
+    """
+    language_name = language_meta.get('language_name', 'unknown').strip().lower()
+    version = language_meta.get('version', 'unknown').strip()
+    kernel_name = language_meta.get('kernel_name', 'unknown').strip().lower()
+    kernel_display_name = language_meta.get('kernel_display_name', 'unknown').strip().lower()
+    kernel_language = language_meta.get('kernel_language', 'unknown').strip().lower()
+
+    candidates = [language_name, kernel_language, kernel_name, kernel_display_name]
+    is_python = any('python' in value for value in candidates)
+    if not is_python:
+        return False
+
+    if version and version != 'unknown':
+        major = version.split('.', 1)[0].strip()
+        return major == '3'
+
+    python3_markers = ('python3', 'python 3', 'py3')
+    return any(any(marker in value for marker in python3_markers) for value in candidates)
+
+
+def is_missing_language_metadata(language_meta):
+    values = [
+        language_meta.get('language_name', 'unknown'),
+        language_meta.get('version', 'unknown'),
+        language_meta.get('kernel_name', 'unknown'),
+        language_meta.get('kernel_display_name', 'unknown'),
+        language_meta.get('kernel_language', 'unknown'),
+    ]
+    return all(str(value).strip().lower() in {'', 'unknown', 'none'} for value in values)
 
 def check_notebook_validity(nb_path):  
     """
@@ -134,24 +173,27 @@ def check_notebook_validity(nb_path):
     # 2. Check if the notebook has code cells
     code_cells = extract_code_cells(nb)
     if not code_cells:
-        print(f"No code cells in the notebook {nb_path}")
+        print(f"No code cells")
         return False, "No code cells"
 
     # 3. Check the language of the notebook. If not Python, we will move it to the error directory
     language = get_notebook_language(nb_path)
     if language is None:
+        print(f"Cannot determine the language")
         return False, "Cannot read"
     
-    language_name, version, kernel_name = language
-    version = str(version)
+    metadata_missing = is_missing_language_metadata(language)
 
-    if (
-        version == "unknown" and 'python3' not in kernel_name.lower()
-        or not version.startswith("3")
-        or 'python' not in language_name.lower()
-    ):
-        # print(f"Language is not Python 3 ({language_name} {version}) in the notebook {nb_path}")
-        return False, "Non-Python"
+    if not metadata_missing and not is_python3_notebook(language):
+        language_name = language.get('language_name', 'unknown')
+        version = language.get('version', 'unknown')
+        kernel_name = language.get('kernel_name', 'unknown')
+        kernel_display_name = language.get('kernel_display_name', 'unknown')
+        print(
+            "Language is not Python 3 "
+            f"(language={language_name}, version={version}, kernel={kernel_name}, display={kernel_display_name})"
+        )
+        return False, "Non-Python3"
 
     # 4. Check if the code cells are valid python code
     for cell in nb['cells']:
@@ -161,8 +203,11 @@ def check_notebook_validity(nb_path):
                 try:
                     ast.parse(source_code)
                 except Exception as e:
-                    print(f"AST Parsing Error during read_notebook in the notebook {nb_path}")
+                    print(f"AST Parsing Error")
                     return False, "AST Parsing Error"
+
+    if metadata_missing:
+        print(f"Notebook metadata is missing; treating as Python based on parsable code cells")
 
     return True, "Success"
 

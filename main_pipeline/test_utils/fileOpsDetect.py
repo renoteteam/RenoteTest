@@ -6,6 +6,10 @@ import builtins
 import shutil
 import pandas as pd
 import numpy as np
+try:
+    import joblib
+except Exception:
+    joblib = None
 from io import StringIO
 from pathlib import Path
 from contextlib import redirect_stdout, redirect_stderr, contextmanager
@@ -291,6 +295,9 @@ class DataMockFactory:
         if ft == 'pickle':
             return md.get('object', None)
 
+        if ft == 'joblib':
+            return md.get('object', vfd.content)
+
         if ft == 'json':
             return md.get('object', {})
 
@@ -378,6 +385,9 @@ class SafeFileIOMonitor:
             'np_load': np.load,
             'np_save': np.save,
             'np_savez': np.savez,
+            # joblib
+            'joblib_dump': joblib.dump if joblib is not None else None,
+            'joblib_load': joblib.load if joblib is not None else None,
             # pathlib
             'path_open': getattr(Path, 'open', None),
             'path_read_text': getattr(Path, 'read_text', None),
@@ -755,6 +765,37 @@ class SafeFileIOMonitor:
         np.save = _virtual_save
         np.savez = _virtual_savez
 
+    # -------------- JOBLIB --------------
+    def _patch_joblib(self):
+        if joblib is None or self._original.get('joblib_dump') is None or self._original.get('joblib_load') is None:
+            return
+
+        def _virtual_dump(value, filename, *a, **kw):
+            p = str(filename)
+            self.file_hooks.log_file_op("write", filename)
+            self._update_virtual_fs(
+                p,
+                "joblib serialized object",
+                file_type='joblib',
+                metadata={'object': value}
+            )
+            try:
+                return self._original['joblib_dump'](value, filename, *a, **kw)
+            except Exception:
+                return [p]
+
+        def _virtual_load(filename, *a, **kw):
+            p = str(filename)
+            self.file_hooks.log_file_op("read", filename)
+            try:
+                return self._original['joblib_load'](filename, *a, **kw)
+            except Exception:
+                mock = self.virtual_fs.get_mock_object(p)
+                return mock if mock is not None else None
+
+        joblib.dump = _virtual_dump
+        joblib.load = _virtual_load
+
     # ------------- PATHLIB -------------
     def _patch_pathlib(self):
         def _virtual_path_open(p_self, mode='r', *a, **kw):
@@ -819,6 +860,7 @@ class SafeFileIOMonitor:
         self._patch_shutil()
         self._patch_pandas()
         self._patch_numpy()
+        self._patch_joblib()
         self._patch_pathlib()
 
     # ------------- RESTORE ---------------
@@ -852,6 +894,11 @@ class SafeFileIOMonitor:
         np.load = self._original['np_load']
         np.save = self._original['np_save']
         np.savez = self._original['np_savez']
+
+        if joblib is not None and self._original.get('joblib_dump') is not None:
+            joblib.dump = self._original['joblib_dump']
+        if joblib is not None and self._original.get('joblib_load') is not None:
+            joblib.load = self._original['joblib_load']
 
         if self._original['path_open'] is not None:
             Path.open = self._original['path_open']
