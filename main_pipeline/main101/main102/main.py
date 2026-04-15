@@ -80,6 +80,7 @@ def process_notebooks_in_shell_env(local_env, config):
     results_cache_path = config['results_cache_path']
     err_cache_path = config['err_cache_path']
     resume = config['resume']           # 1 or 0
+    export_tested_modules_req = config.get('export_tested_modules_req', False)
     backup_venv_path = os.path.join(config['backup_envs_path'], local_env)
     source_venv_path = os.path.join(config['source_envs_path'], local_env)
     total_repos = config['total_repos']
@@ -141,7 +142,8 @@ def process_notebooks_in_shell_env(local_env, config):
         'err_cache_path': err_cache_path,
         'resume': resume,
         'tmp_env_dir': tmp_env_dir,
-        'has_req_file': has_req_file
+        'has_req_file': has_req_file,
+        'export_tested_modules_req': export_tested_modules_req,
     }
 
     # Save the data to a json file
@@ -169,7 +171,7 @@ def process_notebooks_in_shell_env(local_env, config):
     print(f"{local_env} | \x1b[1m\x1b[38;5;201m{repo_index}/{total_repos}. {repo_name}\x1b[0m \x1b[32mDONE\x1b[0m")
 
 
-def create_config(index, total_repos, repo_path, nb_paths, results_cache_path, err_cache_path, resume, backup_envs_path, source_envs_path, json_paths):
+def create_config(index, total_repos, repo_path, nb_paths, results_cache_path, err_cache_path, resume, backup_envs_path, source_envs_path, json_paths, export_tested_modules_req=False):
     '''Create a configuration dictionary for processing a repository.'''
     return {
         'index': index,
@@ -181,7 +183,8 @@ def create_config(index, total_repos, repo_path, nb_paths, results_cache_path, e
         'resume': resume,
         'backup_envs_path': backup_envs_path,
         'source_envs_path': source_envs_path,
-        'json_paths': json_paths
+        'json_paths': json_paths,
+        'export_tested_modules_req': export_tested_modules_req,
     }
 
 
@@ -192,14 +195,27 @@ def process_notebooks_sequential(repo_nb_csv_path,
                               resume, 
                               backup_envs_path, 
                               source_envs_path, 
-                              env='nb1_venv'):
+                              env='nb1_venv',
+                              export_tested_modules_req=False):
 
     repo_dict, total_repos, total_nbs = read_valid_notebooks_csv(repo_nb_csv_path, resume, results_cache_path, err_cache_path)
 
     print(f"TOTAL {total_repos} REPOSITORIES & {total_nbs} NOTEBOOKS TO PROCESS")
 
     for repo_index, (repo_path, nb_paths) in enumerate(list(repo_dict.items())[:1], start=1):
-        config = create_config(repo_index, len(repo_dict), repo_path, nb_paths, results_cache_path, err_cache_path, resume, backup_envs_path, source_envs_path, json_paths)
+        config = create_config(
+            repo_index,
+            len(repo_dict),
+            repo_path,
+            nb_paths,
+            results_cache_path,
+            err_cache_path,
+            resume,
+            backup_envs_path,
+            source_envs_path,
+            json_paths,
+            export_tested_modules_req=export_tested_modules_req,
+        )
         try:
             process_notebooks_in_shell_env(env, config)
         except Exception as e:
@@ -228,7 +244,8 @@ def process_notebooks_parallel(repo_nb_csv_path,
                             resume, 
                             backup_envs_path, 
                             source_envs_path,
-                            num_envs):
+                            num_envs,
+                            export_tested_modules_req=False):
 
     repo_dict, total_repos, total_nbs = read_valid_notebooks_csv(repo_nb_csv_path, resume, results_cache_path, err_cache_path)
     print(f"TOTAL {total_repos} REPOSITORIES, {total_nbs} NOTEBOOKS TO PROCESS")
@@ -237,7 +254,19 @@ def process_notebooks_parallel(repo_nb_csv_path,
     list_of_all_repos = split_dict_by_chunk_size(repo_dict, chunk_size=len(envs) * 3)
     for repo_list in list_of_all_repos:
         all_repos_with_assign_ids = [
-            create_config(i, len(repo_list), repo_path, nb_paths, results_cache_path, err_cache_path, resume, backup_envs_path, source_envs_path, json_paths)
+            create_config(
+                i,
+                len(repo_list),
+                repo_path,
+                nb_paths,
+                results_cache_path,
+                err_cache_path,
+                resume,
+                backup_envs_path,
+                source_envs_path,
+                json_paths,
+                export_tested_modules_req=export_tested_modules_req,
+            )
             for i, (repo_path, nb_paths) in enumerate(repo_list.items(), start=1)
         ]
         li_of_li_tasks = split_list_into_n_parts(all_repos_with_assign_ids, len(envs))
@@ -265,6 +294,7 @@ if __name__ == '__main__':
 
     env = 'nb1_venv'
     num_envs = 16
+    export_tested_modules_req = os.environ.get('RENOTE_EXPORT_TESTED_MODULES_REQ', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
 
     # process_notebooks_sequential(repo_nb_csv_path=args.repo_nb_csv_path,
     #                        json_paths=args.json_paths,
@@ -282,4 +312,5 @@ if __name__ == '__main__':
                              resume=args.resume,
                              backup_envs_path=args.backup_envs_path,
                              source_envs_path=args.source_envs_path,
-                             num_envs=num_envs)
+                             num_envs=num_envs,
+                             export_tested_modules_req=export_tested_modules_req)

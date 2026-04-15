@@ -1,5 +1,8 @@
 import copy
 from collections import defaultdict
+from pathlib import Path
+import re
+import shutil
 
 from main_pipeline.test_utils.testFiles import TestFiles
 from main_pipeline.test_utils.testExecution import TestExecution
@@ -11,6 +14,91 @@ from main_pipeline.renote_utils.FixFileNotFound import FixFileNotFound
 from main_pipeline.renote_utils.FixModuleNotFound import FixModuleNotFound
 from main_pipeline.renote_utils.FixNameErrorLLM import FixNameErrorLLM
 from main_pipeline.renote_utils.nb_utils import StaticAST, install_missing_module
+
+
+def clean_up_temp_files(temp_files, path_name):
+    """
+    Clean up temporary files and folders created during notebook processing.
+    """
+    if isinstance(temp_files, (str, Path)):
+        temp_files = [temp_files]
+
+    normalized_paths = []
+    seen_paths = set()
+    for temp_file in temp_files or []:
+        if not temp_file:
+            continue
+        temp_path = Path(temp_file).resolve()
+        if temp_path in seen_paths:
+            continue
+        seen_paths.add(temp_path)
+        normalized_paths.append(temp_path)
+
+    if not normalized_paths:
+        return
+
+    print_msg(f"🧨 Cleaning up {len(normalized_paths)} path(s) from {path_name}", 1)
+    for i, temp_file in enumerate(normalized_paths, start=1):
+        if temp_file.exists():
+            print_msg(f"{i}. 🧹 Attempt to delete {temp_file}", 2)
+            try:
+                if temp_file.is_dir():
+                    shutil.rmtree(temp_file)
+                    print_msg("✅ Deleted a folder", 3)
+                else:
+                    temp_file.unlink()
+                    print_msg("✅ Deleted a file", 3)
+            except Exception as e:
+                print_msg(f"❌ Failed to delete: {e}", 3)
+
+
+def build_tested_dependencies_req_path(repo_path):
+    repo_dir = Path(repo_path).resolve()
+    safe_repo_name = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_dir.name).strip("._") or "repo"
+    return repo_dir / f"requirements_tested_modules_{safe_repo_name}.txt"
+
+
+def update_tested_dependencies_requirements(nb_path, repo_path, req_path, module_versions):
+    """
+    Analyze notebook imports and incrementally update a generated requirements file.
+    """
+    module_results = TestModule(nb_path, repo_path).analyze()
+    before_modules = set(module_versions.keys())
+    changed = False
+
+    for module_name, info in module_results.items():
+        new_version = info.get("version") or "unknown"
+        old_version = module_versions.get(module_name)
+
+        if old_version is None:
+            module_versions[module_name] = new_version
+            changed = True
+            continue
+
+        # Prefer known versions over unknown when a later notebook provides one.
+        if old_version == "unknown" and new_version != "unknown":
+            module_versions[module_name] = new_version
+            changed = True
+
+    req_path = Path(req_path)
+    if changed or not req_path.exists():
+        lines = []
+        for module_name in sorted(module_versions):
+            version = module_versions[module_name]
+            if version and version != "unknown":
+                lines.append(f"{module_name}=={version}")
+            else:
+                lines.append(module_name)
+
+        req_path.parent.mkdir(parents=True, exist_ok=True)
+        req_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+    new_modules = len(set(module_versions.keys()) - before_modules)
+    return {
+        "new_modules": new_modules,
+        "total_modules": len(module_versions),
+        "updated": changed,
+    }
 
 
 def test_notebook_module_file_execution(nb_path, repo_path, post_fix):
@@ -365,7 +453,7 @@ def execute_with_module_file_name_fixes(nb_path, tmp_env_dir):
 
     return nb_exec_result
 
-def process_nb(nb_path, repo_path, tmp_env_dir):
+def process_nb(nb_path, repo_path, tmp_env_dir, defer_cleanup=False, cleanup_registry=None, export_tested_modules_req=False):
     """
     Process the notebook and return the results, including:
     1. Read the notebook and get the code cells
@@ -377,92 +465,141 @@ def process_nb(nb_path, repo_path, tmp_env_dir):
     """
     paper_results = {}
 
-    # Step 1: Pre-execution test
-    print_msg("1️⃣ Pre-execution test", 2)
-    try:
-        pre_test_result = test_notebook_module_file_execution(nb_path, repo_path, "pre")
-    except TimeoutError:
-        print_msg(f"❌ Timeout during pre-execution test", 3)
-        pre_test_result = {"error": "Timeout"}
-    except Exception as e:
-        print_msg(f"❌ Error during pre-execution test: {e}", 3)
-        pre_test_result = {"error": str(e)}
+    missing_files_paths_to_remove = set()
+    name_fixed_paths = set()
+    tested_modules_req_files = set()
 
-    # Step 2: Attempt execution + fixing
-    print_msg(f"2️⃣ Initial execution and fixing of the notebook (if needed)", 2)
-    result = execute_with_module_file_name_fixes(nb_path, tmp_env_dir)
+    registry_missing = missing_files_paths_to_remove
+    registry_name_fixed = name_fixed_paths
+    registry_req_files = tested_modules_req_files
+    registry_module_versions = {}
+    tested_req_path = None
 
-    # Step 3: Unpack execution results
-    all_fix_errors_results = result['all_exec_results']
-    file_creation_error = result['err_in_file_creation']
-    ast_status = result['return_ast_status']
-    total_module_fixing_llm = result['total_module_fixing_llm']
-    success_module_fixing_llm = result['success_module_fixing_llm']
-    installed_modules = result['installed_modules']
-    current_nb_path = result['current_nb_path']
-    missing_files_paths_to_remove = result['missing_files_paths_to_remove']
-    name_fixed_paths = result['name_fixed_paths']
+    if cleanup_registry is not None:
+        registry_missing = cleanup_registry.setdefault('missing_files_paths_to_remove', set())
+        registry_name_fixed = cleanup_registry.setdefault('name_fixed_paths', set())
+        registry_req_files = cleanup_registry.setdefault('tested_modules_req_files', set())
+        registry_module_versions = cleanup_registry.setdefault('tested_module_versions', {})
+        tested_req_path = cleanup_registry.get('tested_req_path')
 
-    # Step 4: Summarize intermediate fix stats
-    agg_results = summarize_fix_progress(all_fix_errors_results)
+    if export_tested_modules_req:
+        if tested_req_path is None:
+            tested_req_path = build_tested_dependencies_req_path(repo_path)
+            if cleanup_registry is not None:
+                cleanup_registry['tested_req_path'] = tested_req_path
 
-    # Step 5: Extract initial and final execution snapshots
-    initial_exec_result = all_fix_errors_results[0]
-    result_dict_after_all_fixes = copy.deepcopy(all_fix_errors_results[-1])
-    final_exec_result = result_dict_after_all_fixes
+        registry_req_files.add(tested_req_path)
+        tested_modules_req_files.add(tested_req_path)
 
-    # Step 6: Prepare execution summary
-    def get_max_cell_num(exec_result):
-        if exec_result['err_cell_num'] > 0 and exec_result['status'] != "executable":
-            return exec_result['err_cell_num'] - 1
-        return exec_result['err_cell_num']
-
-    renote_result = {
-        'Initial Total Code Cells': initial_exec_result['total_code_cells'],
-        'Initial_Status': initial_exec_result['status'],
-        'Initial_max_execute_cells': get_max_cell_num(initial_exec_result),
-
-        'Final Total Code Cells': final_exec_result['total_code_cells'],
-        'Final_Status': final_exec_result['status'],
-        'Final_max_execute_cells': get_max_cell_num(final_exec_result),
-
-        'FileCreationError (Manual)': file_creation_error,
-        'ast_status': ast_status,
-        'total_module_fixing_using_llm': total_module_fixing_llm,
-        'success_module_fixing_using_llm': success_module_fixing_llm,
-        'missing_modules': installed_modules,
-    }
-
-    # Step 7: Add derived metrics
-    renote_result['Increased_execution_cells'] = renote_result['Final_max_execute_cells'] - renote_result['Initial_max_execute_cells']
-    renote_result['Increased_exection_percentage'] = (
-        (renote_result['Final_max_execute_cells'] / renote_result['Final Total Code Cells']) * 100 - 
-        (renote_result['Initial_max_execute_cells'] / renote_result['Initial Total Code Cells']) * 100
-    )
-
-    # Step 8: Combine with fix stats
-    renote_result = {**renote_result, **agg_results}
-    print_renote_results(renote_result, 2)
-
-    # Step 9: Post-execution test
-    print()
-    print_msg("3️⃣ Post-execution test", 2)
-    if pre_test_result.get('error') == "Timeout":
-        print_msg(f"❌ Skipping post-execution test due to pre-execution timeout", 2)
-        post_test_result = pre_test_result
-    else:
         try:
-            post_test_result = test_notebook_module_file_execution(current_nb_path, repo_path, "post")
+            req_update = update_tested_dependencies_requirements(
+                nb_path,
+                repo_path,
+                tested_req_path,
+                registry_module_versions,
+            )
+            if req_update['updated']:
+                print_msg(
+                    f"📝 Updated tested requirements: +{req_update['new_modules']} module(s), total={req_update['total_modules']}",
+                    3,
+                )
+        except Exception as export_error:
+            print_msg(f"⚠️ Failed to update tested requirements for {Path(nb_path).name}: {export_error}", 3)
+
+    try:
+        # Step 1: Pre-execution test
+        print_msg("1️⃣ Pre-execution test", 2)
+        try:
+            pre_test_result = test_notebook_module_file_execution(nb_path, repo_path, "pre")
+        except TimeoutError:
+            print_msg(f"❌ Timeout during pre-execution test", 3)
+            pre_test_result = {"error": "Timeout"}
         except Exception as e:
-            print_msg(f"❌ Error during post-execution test: {e}", 2)
-            post_test_result = {"error": str(e)}
+            print_msg(f"❌ Error during pre-execution test: {e}", 3)
+            pre_test_result = {"error": str(e)}
 
-    paper_results = {
-        "pre_test_result": pre_test_result,
-        "renote_result": renote_result,
-        "post_test_result": post_test_result,
-        'missing_files_paths_to_remove': missing_files_paths_to_remove,
-        'name_fixed_paths': name_fixed_paths
-    }
+        # Step 2: Attempt execution + fixing
+        print_msg(f"2️⃣ Initial execution and fixing of the notebook (if needed)", 2)
+        result = execute_with_module_file_name_fixes(nb_path, tmp_env_dir)
 
-    return paper_results
+        # Step 3: Unpack execution results
+        all_fix_errors_results = result['all_exec_results']
+        file_creation_error = result['err_in_file_creation']
+        ast_status = result['return_ast_status']
+        total_module_fixing_llm = result['total_module_fixing_llm']
+        success_module_fixing_llm = result['success_module_fixing_llm']
+        installed_modules = result['installed_modules']
+        current_nb_path = result['current_nb_path']
+        missing_files_paths_to_remove = set(result['missing_files_paths_to_remove'])
+        name_fixed_paths = set(result['name_fixed_paths'])
+        registry_missing.update(missing_files_paths_to_remove)
+        registry_name_fixed.update(name_fixed_paths)
+
+        # Step 4: Summarize intermediate fix stats
+        agg_results = summarize_fix_progress(all_fix_errors_results)
+
+        # Step 5: Extract initial and final execution snapshots
+        initial_exec_result = all_fix_errors_results[0]
+        result_dict_after_all_fixes = copy.deepcopy(all_fix_errors_results[-1])
+        final_exec_result = result_dict_after_all_fixes
+
+        # Step 6: Prepare execution summary
+        def get_max_cell_num(exec_result):
+            if exec_result['err_cell_num'] > 0 and exec_result['status'] != "executable":
+                return exec_result['err_cell_num'] - 1
+            return exec_result['err_cell_num']
+
+        renote_result = {
+            'Initial Total Code Cells': initial_exec_result['total_code_cells'],
+            'Initial_Status': initial_exec_result['status'],
+            'Initial_max_execute_cells': get_max_cell_num(initial_exec_result),
+
+            'Final Total Code Cells': final_exec_result['total_code_cells'],
+            'Final_Status': final_exec_result['status'],
+            'Final_max_execute_cells': get_max_cell_num(final_exec_result),
+
+            'FileCreationError (Manual)': file_creation_error,
+            'ast_status': ast_status,
+            'total_module_fixing_using_llm': total_module_fixing_llm,
+            'success_module_fixing_using_llm': success_module_fixing_llm,
+            'missing_modules': installed_modules,
+        }
+
+        # Step 7: Add derived metrics
+        renote_result['Increased_execution_cells'] = renote_result['Final_max_execute_cells'] - renote_result['Initial_max_execute_cells']
+        renote_result['Increased_exection_percentage'] = (
+            (renote_result['Final_max_execute_cells'] / renote_result['Final Total Code Cells']) * 100 -
+            (renote_result['Initial_max_execute_cells'] / renote_result['Initial Total Code Cells']) * 100
+        )
+
+        # Step 8: Combine with fix stats
+        renote_result = {**renote_result, **agg_results}
+        print_renote_results(renote_result, 2)
+
+        # Step 9: Post-execution test
+        print()
+        print_msg("3️⃣ Post-execution test", 2)
+        if pre_test_result.get('error') == "Timeout":
+            print_msg(f"❌ Skipping post-execution test due to pre-execution timeout", 2)
+            post_test_result = pre_test_result
+        else:
+            try:
+                post_test_result = test_notebook_module_file_execution(current_nb_path, repo_path, "post")
+            except Exception as e:
+                print_msg(f"❌ Error during post-execution test: {e}", 2)
+                post_test_result = {"error": str(e)}
+
+        paper_results = {
+            "pre_test_result": pre_test_result,
+            "renote_result": renote_result,
+            "post_test_result": post_test_result,
+            'missing_files_paths_to_remove': list(missing_files_paths_to_remove),
+            'name_fixed_paths': list(name_fixed_paths),
+        }
+
+        return paper_results
+    finally:
+        if not defer_cleanup:
+            clean_up_temp_files(missing_files_paths_to_remove, "Missing Files")
+            clean_up_temp_files(name_fixed_paths, "Name Fixed Paths")
+            clean_up_temp_files(tested_modules_req_files, "Tested Module Requirements")

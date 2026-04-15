@@ -47,13 +47,17 @@ def main(json_path):
     resume = data["resume"]
     tmp_env_dir = data['tmp_env_dir']
     has_req_file = data['has_req_file']
+    export_tested_modules_req = bool(data.get('export_tested_modules_req', False))
 
     # Initialize caches ahead of time
     results_cache = Index(results_cache_path)
     err_cache = Index(err_cache_path)
 
-    missing_files_paths_to_remove = []
-    name_fixed_paths = []
+    cleanup_registry = {
+        'missing_files_paths_to_remove': set(),
+        'name_fixed_paths': set(),
+        'tested_modules_req_files': set(),
+    }
     
     # Process the notebooks
     try:
@@ -69,18 +73,18 @@ def main(json_path):
 
             print("\n    " + f"\x1b[1m\x1b[38;5;215m[{i}/{len(nb_paths)}] {nb_name}\x1b[0m")
 
-            missing_files_paths_to_remove = []
-            name_fixed_paths = []
-
             try:
-                result = process_nb(nb_path, repo_path, tmp_env_dir)
+                result = process_nb(
+                    nb_path,
+                    repo_path,
+                    tmp_env_dir,
+                    defer_cleanup=True,
+                    cleanup_registry=cleanup_registry,
+                    export_tested_modules_req=export_tested_modules_req,
+                )
                 pre_exec_result = result['pre_test_result']
                 post_exec_result = result['post_test_result']
                 renote_result = result['renote_result']
-                if result['missing_files_paths_to_remove']:
-                    missing_files_paths_to_remove.extend(result['missing_files_paths_to_remove'])
-                if result['name_fixed_paths']: 
-                    name_fixed_paths.extend(result['name_fixed_paths'])
                 
                 paper_results = renote_result
                 paper_results['repo_path'] = repo_path
@@ -101,8 +105,9 @@ def main(json_path):
     finally:
         print()
         clean_up_temp_files(json_path, "JSON Configs")
-        clean_up_temp_files(missing_files_paths_to_remove, "Missing Files")
-        clean_up_temp_files(name_fixed_paths, "Name Fixed Paths")
+        clean_up_temp_files(cleanup_registry['missing_files_paths_to_remove'], "Missing Files")
+        clean_up_temp_files(cleanup_registry['name_fixed_paths'], "Name Fixed Paths")
+        clean_up_temp_files(cleanup_registry['tested_modules_req_files'], "Tested Module Requirements")
 
 
 if __name__ == '__main__':
